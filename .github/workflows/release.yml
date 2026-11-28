@@ -1,0 +1,39 @@
+name: Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat <<'EOF' > /tmp/release_notes.md
+          OptiCaptureHost v2.12.0 简体中文版（Windows x64）构建产物压缩包，无需登录即可直接下载。
+
+          ### 使用说明
+          1. 下载下方 `OptiCaptureHost-zh-CN-win64.zip` 并解压。
+          2. 建议搭配官方原版 [tegraultra/OptiCaptureHost Releases](https://github.com/tegraultra/OptiCaptureHost/releases) 中的 `Full.Pack` 整合包使用：用本压缩包中的 `OptiCaptureLauncher.exe` 和 `OptiCaptureHost.exe` 覆盖替换官方整合包中的原版 exe。
+          3. 游戏需运行在无边框全屏或窗口模式。
+
+          ### 来源与许可
+          - 原项目：[tegraultra/OptiCaptureHost](https://github.com/tegraultra/OptiCaptureHost)
+          - 汉化分支：[xrbbm/OptiCaptureHostCN](https://github.com/xrbbm/OptiCaptureHostCN)（`zh-cn`）
+          - 开源协议：GPL-3.0
+          EOF
+          sed -i 's/^          //' /tmp/release_notes.md
+          gh release create "${GITHUB_REF_NAME}" \
+            "OptiCaptureHost-zh-CN-win64.zip" \
+            --title "OptiCaptureHost v2.12.0 简体中文版" \
+            --notes-file /tmp/release_notes.md
