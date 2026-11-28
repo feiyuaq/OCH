@@ -1,0 +1,176 @@
+name: 简体中文 Windows 构建
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [zh-cn]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zh-cn-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  translate:
+    if: github.ref == 'refs/heads/zh-cn'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: i18n/package-lock.json
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/opticapture-models
+          key: opus-mt-en-zh-q8-046f55aec303cdee3e0318604406d4df20f1e8ea
+      - run: npm ci --prefix i18n --ignore-scripts --no-audit --no-fund
+      - name: Translate and validate the UI catalog
+        env:
+          MODEL_CACHE_DIR: ${{ runner.temp }}/opticapture-models
+        run: node i18n/translate.mjs generated
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zh-cn-catalog
+          path: generated/
+          if-no-files-found: error
+          retention-days: 1
+
+  windows:
+    needs: translate
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: zh-cn-catalog
+          path: generated
+
+      # NVIDIA's DLSS SDK (headers + static library), from NVIDIA's own public repository, pinned to the release tag v6.8.0.
+      # If this step fails the host is built without DLSS (the host's log then says so).
+      - name: Fetch NVIDIA DLSS SDK
+        shell: pwsh
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $c = '374959484e79a640feaba44c93ac8cfb0a03f5b5'
+          New-Item -ItemType Directory -Force third_party/ngx/include, third_party/ngx/lib | Out-Null
+          $files = @{
+            'include/nvsdk_ngx.h' = 'include'; 'include/nvsdk_ngx_defs.h' = 'include'; 'include/nvsdk_ngx_defs_dlssd.h' = 'include'
+            'include/nvsdk_ngx_helpers.h' = 'include'; 'include/nvsdk_ngx_helpers_dlssd.h' = 'include'; 'include/nvsdk_ngx_params.h' = 'include'
+            'lib/Windows_x86_64/x64/nvsdk_ngx_s.lib' = 'lib'
+          }
+          $hdr = @{ Accept = 'application/vnd.github.raw'; Authorization = "Bearer $env:GH_TOKEN"; 'User-Agent' = 'opticapturehost-ci' }
+          foreach ($f in $files.Keys) {
+            $out = "third_party/ngx/$($files[$f])/$(Split-Path $f -Leaf)"
+            try {
+              Invoke-WebRequest "https://api.github.com/repos/NVIDIA/DLSS/contents/$($f)?ref=$c" -Headers $hdr -OutFile $out
+            } catch { Write-Host "::warning::contents API failed for $f : $_" }
+            # a Git LFS pointer instead of the file: take the real one from the LFS media server
+            $isPointer = (Test-Path $out) -and ((Get-Item $out).Length -lt 400) -and ((Get-Content $out -TotalCount 1) -like 'version https://git-lfs*')
+            if (-not (Test-Path $out) -or $isPointer) {
+              try { Invoke-WebRequest "https://media.githubusercontent.com/media/NVIDIA/DLSS/$c/$f" -OutFile $out }
+              catch { Write-Host "::warning::could not fetch $f : $_" }
+            }
+          }
+          Get-ChildItem -Recurse third_party/ngx -File | ForEach-Object { Write-Host "$($_.FullName)  $($_.Length)" }
+          if (-not (Test-Path third_party/ngx/lib/nvsdk_ngx_s.lib) -or (Get-Item third_party/ngx/lib/nvsdk_ngx_s.lib).Length -lt 100000 -or -not (Test-Path third_party/ngx/include/nvsdk_ngx.h)) {
+            Write-Host "::warning::DLSS SDK files are missing or invalid; building without DLSS"
+            Remove-Item -Recurse -Force third_party/ngx -ErrorAction SilentlyContinue
+            exit 1
+          }
+
+      # ReShade's public add-on headers (BSD-3-Clause), pinned to the release tag v6.8.0. Only used for the optional depth add-on; if this fails
+      # the add-on is simply not built and everything else is unaffected.
+      - name: Fetch ReShade add-on headers
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          git clone --depth 1 --branch v6.8.0 https://github.com/crosire/reshade.git reshade_src
+          if ($LASTEXITCODE -ne 0) { throw 'could not download the ReShade headers' }
+          New-Item -ItemType Directory -Force third_party/reshade/include | Out-Null
+          Copy-Item reshade_src/include/*.hpp third_party/reshade/include/
+          Copy-Item reshade_src/LICENSE.md third_party/reshade/LICENSE.md
+          Get-ChildItem third_party/reshade -Recurse -File | ForEach-Object { Write-Host $_.FullName }
+
+      - name: Configure
+        run: cmake -S . -B build -A x64 "-DOC_ZH_CN_DIR=${{ github.workspace }}/generated"
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      # The ReShade depth add-on is built on its own and may fail without stopping the build (then it is just missing from the package).
+      - name: Build ReShade depth add-on
+        continue-on-error: true
+        run: cmake --build build --config Release --target OptiCaptureDepthAddon
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item build/Release/OptiCaptureHost.exe dist/
+          Copy-Item build/Release/OptiCaptureLauncher.exe dist/
+          Copy-Item README.md, LICENSE, NOTICE.md dist/
+          # optional ReShade depth helper (only when it was built)
+          if (Test-Path build/Release/OptiCaptureDepth.addon64) {
+            New-Item -ItemType Directory -Force "dist/ReShade depth" | Out-Null
+            Copy-Item build/Release/OptiCaptureDepth.addon64 "dist/ReShade depth/"
+            Copy-Item reshade/OptiCaptureDepth.fx "dist/ReShade depth/"
+            Copy-Item reshade/README.txt "dist/ReShade depth/"
+            if (Test-Path third_party/reshade/LICENSE.md) { Copy-Item third_party/reshade/LICENSE.md "dist/ReShade depth/ReShade-LICENSE.txt" }
+          } else { Write-Host "::warning::the ReShade depth add-on was not built; the package has no 'ReShade depth' folder" }
+
+          # Ship the source for this exact build, including the generated locale.
+          $sourceZip = Join-Path $env:RUNNER_TEMP 'opticapture-source.zip'
+          git archive --format=zip --output="$sourceZip" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'could not archive the build source' }
+          Expand-Archive -LiteralPath $sourceZip -DestinationPath dist/source
+          New-Item -ItemType Directory -Force dist/source/generated | Out-Null
+          Copy-Item generated/zh-CN.json, generated/ui_zh_CN.inc dist/source/generated/
+          if (Test-Path build/Release/OptiCaptureDepth.addon64) {
+            Copy-Item -Recurse third_party/reshade dist/source/third_party/reshade
+          }
+          Compress-Archive -Path dist/* -DestinationPath OptiCaptureHost-zh-CN-win64.zip -Force
+
+      # Binaries are attached to this run, not published as a Release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OptiCaptureHost-zh-CN-win64
+          path: OptiCaptureHost-zh-CN-win64.zip
+          if-no-files-found: error
+
+  save-translations:
+    needs: [translate, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zh-cn-catalog
+          path: generated
+      - name: Save the compiled translation for the next build
+        run: |
+          current=$(git ls-remote origin refs/heads/zh-cn | cut -f1)
+          if [ "$current" != "$GITHUB_SHA" ]; then
+            echo 'zh-cn has advanced; not writing an outdated catalog.'
+            exit 0
+          fi
+          cp generated/zh-CN.json i18n/zh-CN.json
+          git add -- i18n/zh-CN.json
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'chore(i18n): update Simplified Chinese cache'
+          git push origin HEAD:refs/heads/zh-cn
